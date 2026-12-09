@@ -1,0 +1,4 @@
+FROM rust:1.75-slim
+COPY rust/ /src/
+RUN mkdir -p /bench/bin && cd /src && for f in *.rs; do b=$(basename $f .rs); \
+    rustc $f -o /bench/bin/${b}_def && rustc -C opt-level=3 $f -o /bench/bin/${b}_opt; done
