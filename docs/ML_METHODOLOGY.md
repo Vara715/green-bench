@@ -1,0 +1,9 @@
+# Prediction methodology
+
+Train on one host scope and one target (adjusted J by default). Only REAL rows with an independently verified output and a positive target qualify. The two-mode comparison uses the same complete-case rows. Model A uses language, workload, optimization, concurrency, deployment and input profile. Model B adds execution time, CPU %, peak MiB and task throughput. Energy-derived features are excluded.
+
+Repeated configuration fingerprints stay together. Six independent groups are the minimum. With ten or more groups, a seeded split reserves 20% of groups for untouched evaluation. On the development set, outer GroupKFold compares mean, language mean, linear regression, random forest and gradient boosting. Tree depth is chosen in inner grouped folds by MAE. Categorical encoding and numerical scaling fit inside each pipeline. Candidate selection minimizes outer-fold MAE. The selected model fits only development groups. With 6–9 groups, grouped out-of-fold results are disclosed as selection-biased with no untouched test set.
+
+Reported MAE, RMSE and median absolute error are in joules. R² is omitted when undefined. Both predictor modes share splits and can be compared against the language-mean baseline. Single-host scope, software versions and dataset coverage limit transfer. Permutation importance and marginal partial dependence use held-out configurations where available. Dependent features complicate either interpretation. No confidence band is derived from MAE. Nonphysical predictions and feature-range violations are flagged.
+
+Model artifacts are generated locally, digest-checked and stored beneath GREENBENCH_DATA/models. A changed eligible dataset invalidates inference until retraining. Never install an untrusted Joblib file or an untrusted database containing artifact metadata.

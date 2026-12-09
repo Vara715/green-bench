@@ -1,0 +1,13 @@
+# Workload contract, version 1
+
+An unmeasured serial oracle prepares a portable binary file. Starting with the manifest seed, each byte takes the high eight bits of the next unsigned 32-bit LCG state, (1664525 × state + 1013904223) modulo 2³². All ports receive the same bytes, input dimension, seed and requested workers. SHA-256 covers the full fixture and the complete canonical output. Verification checks the workload, input hash, input size, seed, both worker counts, work-unit type, completed units, input bytes, output hash and success status.
+
+| Workload | Small / standard / large | Task and canonical output |
+|---|---|---|
+| Matrix multiplication | 16 / 64 / 128 square dimension | A and B are consecutive row-major byte matrices. Multiply with integer accumulation. Write every output cell as little-endian uint32. Oracle uses row/column dot products. |
+| Sorting | 256 / 65536 / 524288 integers | Each input byte is an unsigned integer. Sort whole partitions using the language sorting implementation. Merge to produce one globally sorted byte sequence. Oracle sorts the complete input. |
+| JSON parsing | 16 / 1024 / 8192 documents | One compact JSON array of 16 byte-valued numbers per line, no terminal newline. Parse each document once. Concatenate decoded bytes. Serialization of the fixture is outside the measured interval. Rust implements the fixture's restricted array grammar. |
+| Cryptographic hashing | 16 / 2048 / 16384 blocks | SHA-256 each 256-byte block independently. Concatenate all 64-character lowercase hex digests in input order. Rust uses the audited MVP SHA implementation. Other languages use their bundled cryptography libraries. |
+| File processing | 8 / 64 / 256 files | For each 256-byte block, write a file, read it, XOR every byte with 0x5a, overwrite, re-read, and remove. Concatenate verified output bytes in file order. |
+
+Each of 1, 2, 4 or 8 workers receives a nonempty contiguous partition. Python uses explicit Linux fork processes, Node uses worker threads, Go uses goroutines and Rust uses scoped OS threads. Returned partition counts track workers completing work, not simultaneous core residency. Compilers, runtime checks, JIT warm-up, memory layout, validation overhead, native sort strategies and cryptographic acceleration can differ. The primary outcome includes runtime and worker startup, fixture read and digest calculation. File data may use the OS page cache. No fsync or global cache flush is issued. Throughput uses output cells, integers, documents, blocks or files per second. Bytes processed means fixture bytes, not measured disk traffic.

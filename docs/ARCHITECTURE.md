@@ -1,0 +1,7 @@
+# Architecture
+
+The existing React/Vite shell calls the loopback FastAPI service. API and CLI both use app/research/controller.py and the same SQLite database. app/research/design.py validates manifests, explains unsupported profiles and fingerprints canonical treatments. app/core/runner.py prepares commands from allowlists, checks content-addressed builds, and executes isolated, bounded workloads. Native or container output must match app/research/workloads.py before it can contribute evidence.
+
+Alembic adopts existing MVP tables and backs up an unversioned SQLite file using the SQLite backup API. Experiments represent configurations. Campaigns store manifest and host, scheduled_trials represent randomized slots, benchmark_runs store attempts, calibrations store idle windows, and research_artifacts reference model evaluations or generated reports. Foreign identifiers join the layers. The latest trial pointer prevents retries from counting duplicate observations. Historical rows without versioned provenance remain independently inspectable.
+
+Research services share the same dataset selection and eligibility checks. Local Joblib models have stored digests and data fingerprints. Report archives contain the selected dataset, reproducibility metadata, tables, graphs and human-readable report. Swagger at /docs describes current API contracts. Changes from the MVP include a required campaign selection for inferential endpoints, explicit model selection for prediction, O0/O2/O3 labels and explicit confirmation on long campaign actions.
