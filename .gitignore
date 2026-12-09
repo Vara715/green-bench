@@ -1,0 +1,60 @@
+# Internal development instructions and local tooling
+/DEVELOPMENT_PROMPT.md
+/.agents/
+/.codex/
+/.aws/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+.idea/
+.vscode/
+.DS_Store
+*.swp
+
+# Local environments, dependencies and build products
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage*
+htmlcov/
+node_modules/
+dist/
+dist-ssr/
+target/
+*.tsbuildinfo
+
+# Local campaigns, machine snapshots, migrations backups, binaries and models
+/backend/app/data/
+/artifacts/
+/exports/
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.sqlite3-*
+*.bak
+*.joblib
+*.parquet
+*.log
+
+# Browser/test output
+test-results/
+playwright-report/
+blob-report/
+
+# Developer-local authentication and shell configuration
+/.ssh/
+/.secrets/
+/.npmrc
+/.netrc
+/.envrc

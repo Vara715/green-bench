@@ -1,0 +1,1 @@
+{"schema_version":1,"name":"Four-language native pilot","mode":"pilot","languages":["Python","Node.js","Go","Rust"],"workloads":["Matrix Multiplication","Sorting","JSON Parsing","Cryptographic Hashing","File Processing"],"optimizations":["O2"],"concurrencies":[1,2],"deployments":["Native"],"sizes":["small"],"repetitions":1}

@@ -25,7 +25,7 @@ export const Header: React.FC<HeaderProps> = ({
   onSourceChange
 }) => {
   return (
-    <header className="h-16 px-8 border-b border-slate-800 bg-slate-900/60 backdrop-blur-md flex items-center justify-between shrink-0 sticky top-0 z-20">
+    <header className="min-h-16 flex-wrap px-3 md:px-8 border-b border-slate-800 bg-slate-900/60 backdrop-blur-md flex items-center justify-between shrink-0 sticky top-0 z-20">
       <div>
         <h2 className="text-lg font-bold text-white tracking-tight">{title}</h2>
         <p className="text-xs text-slate-400">{subtitle}</p>
@@ -33,8 +33,8 @@ export const Header: React.FC<HeaderProps> = ({
 
       <div className="flex items-center gap-3">
         {/* Data source view: demo and live values are never blended unless "All" is chosen */}
-        <div className="hidden lg:flex items-center rounded-lg border border-slate-700 overflow-hidden text-[11px] font-semibold" title="Which data the dashboard, comparison, analysis and prediction pages use">
-          {([['LIVE', 'Live'], ['DEMO DATA', 'Demo data'], ['ALL', 'All (mixed)']] as [DataSourceView, string][]).map(([v, label]) => (
+        <div className="flex items-center rounded-lg border border-slate-700 overflow-hidden text-[11px] font-semibold" title="Which data the dashboard, comparison, analysis and prediction pages use">
+          {([['LIVE', 'Live'], ['DEMO DATA', 'Demo data']] as [DataSourceView, string][]).map(([v, label]) => (
             <button
               key={v}
               onClick={() => onSourceChange(v)}

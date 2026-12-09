@@ -1,4 +1,4 @@
-FROM rust:1.75-slim
+FROM rust:1.86.0-bookworm
 COPY rust/ /src/
-RUN mkdir -p /bench/bin && cd /src && for f in *.rs; do b=$(basename $f .rs); \
-    rustc $f -o /bench/bin/${b}_def && rustc -C opt-level=3 $f -o /bench/bin/${b}_opt; done
+ARG LEVEL
+RUN mkdir -p /bench/bin && cd /src && for b in matrix_mult sorting json_parse hash_bench file_proc; do rustc -C opt-level=${LEVEL#O} $b.rs -o /bench/bin/$b || exit 1; done

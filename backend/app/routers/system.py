@@ -10,7 +10,7 @@ def health_check():
     return {
         "status": "healthy",
         "service": "GreenBench Empirical Energy Benchmarking Framework",
-        "version": "1.0.0-mvp"
+        "version": "2.0"
     }
 
 @router.get("/system-info", response_model=Dict[str, Any])

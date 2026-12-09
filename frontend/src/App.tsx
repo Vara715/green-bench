@@ -1,201 +1,154 @@
-import React, { useState, useEffect } from 'react';
-import { Sidebar } from './components/Sidebar';
-import { Header } from './components/Header';
-import { SystemInfoModal } from './components/SystemInfoModal';
-import { DashboardPage } from './pages/DashboardPage';
-import { RunExperimentPage } from './pages/RunExperimentPage';
-import { BenchmarksPage } from './pages/BenchmarksPage';
-import { ResultsPage } from './pages/ResultsPage';
-import { ComparePage } from './pages/ComparePage';
-import { EnergyAnalysisPage } from './pages/EnergyAnalysisPage';
-import { PredictionPage } from './pages/PredictionPage';
-import { DatasetPage } from './pages/DatasetPage';
-import { api } from './services/api';
-import type { DataSourceView } from './services/api';
-import type { DashboardData, SystemInfo } from './types';
+import { useState } from "react";
+import { Sidebar } from "./components/Sidebar";
+import { Header } from "./components/Header";
+import { SystemInfoModal } from "./components/SystemInfoModal";
+import { DashboardPage } from "./pages/DashboardPage";
+import { Configure, CampaignDetail, Benchmarks } from "./pages/CampaignPages";
+import { ResearchAnalysis, ResearchDashboard } from "./pages/ResearchAnalysis";
+import { ResearchDataset } from "./pages/ResearchDataset";
+import { useResource } from "./services/research";
+import type { Row } from "./services/research";
+import type { DataSourceView } from "./services/api";
+import { Notice, Panel } from "./components/ResearchControls";
 
-export const App: React.FC = () => {
-  const [currentTab, setCurrentTab] = useState('dashboard');
-  const [dashboardData, setDashboardData] = useState<DashboardData | null>(null);
-  const [systemInfo, setSystemInfo] = useState<SystemInfo | null>(null);
-  const [loadingDashboard, setLoadingDashboard] = useState(true);
-  const [isRefreshing, setIsRefreshing] = useState(false);
-  const [isSystemInfoOpen, setIsSystemInfoOpen] = useState(false);
-  const [source, setSourceState] = useState<DataSourceView>('DEMO DATA');
-
-  const changeSource = (s: DataSourceView) => {
-    api.setSource(s);
-    setSourceState(s);
-  };
-
-  const fetchGlobalData = async (chosen: DataSourceView = source) => {
-    api.setSource(chosen);
-    try {
-      const [dash, sys] = await Promise.all([
-        api.getDashboard(),
-        api.getSystemInfo()
-      ]);
-      setDashboardData(dash);
-      setSystemInfo(sys);
-    } catch (err) {
-      console.error('Error fetching global telemetry:', err);
-    } finally {
-      setLoadingDashboard(false);
-      setIsRefreshing(false);
-    }
-  };
-
-  useEffect(() => {
-    fetchGlobalData(source);
-  }, [source]);
-
-  const handleRefresh = () => {
-    setIsRefreshing(true);
-    fetchGlobalData();
-  };
-
-  // After the user ran real benchmarks, show them (not the seeded demo values)
-  const showLive = (tab: string) => {
-    changeSource('LIVE');
-    setCurrentTab(tab);
-  };
-
-  const getPageInfo = () => {
-    switch (currentTab) {
-      case 'dashboard':
-        return {
-          title: 'GreenBench Dashboard',
-          subtitle: 'Empirical software energy analysis & performance telemetry'
-        };
-      case 'run':
-        return {
-          title: 'Run Experiment',
-          subtitle: 'Configure deterministic workloads and execute live benchmarks'
-        };
-      case 'benchmarks':
-        return {
-          title: 'Workload Specifications',
-          subtitle: 'Algorithmic properties, deterministic parameters & source details'
-        };
-      case 'results':
-        return {
-          title: 'Benchmark Results',
-          subtitle: 'Detailed tabular records with filtering, searching, and sorting'
-        };
-      case 'compare':
-        return {
-          title: 'Multi-Language Comparison',
-          subtitle: 'Side-by-side empirical performance and energy efficiency charts'
-        };
-      case 'analysis':
-        return {
-          title: 'Energy Analysis',
-          subtitle: 'Statistical distributions, efficiency metrics & Pearson correlations'
-        };
-      case 'prediction':
-        return {
-          title: 'Machine Learning Prediction',
-          subtitle: 'Scikit-learn baseline linear model for energy estimation'
-        };
-      case 'dataset':
-        return {
-          title: 'Benchmark Dataset',
-          subtitle: 'Corpus of observations with direct CSV and JSON export'
-        };
-      default:
-        return { title: 'GreenBench', subtitle: 'Software Energy Framework' };
-    }
-  };
-
-  const pageInfo = getPageInfo();
-
+const titles: Record<string, string> = {
+  dashboard: "Dashboard",
+  run: "Run experiment",
+  campaigns: "Research campaigns",
+  benchmarks: "Benchmarks",
+  results: "Trial results",
+  compare: "Matched comparison",
+  analysis: "Energy analysis",
+  hypotheses: "Hypothesis testing",
+  training: "Model training",
+  prediction: "Energy prediction",
+  recommendations: "Recommendations",
+  dataset: "Research dataset",
+  reports: "Research reports",
+};
+export function App() {
+  const [tab, go] = useState("dashboard"),
+    [source, setSource] = useState<DataSourceView>("LIVE"),
+    [modal, show] = useState(false),
+    [version, refresh] = useState(0),
+    [selected, select] = useState("");
+  const sys = useResource("system-info", {}, version),
+    c = useResource("campaigns", {}, version, 5000);
+  const demo = source === "DEMO DATA";
+  const id = c.data?.some((r: Row) => r.id === selected)
+    ? selected
+    : (c.data?.[0]?.id ?? "");
+  const dataset = ["dataset", "results"].includes(tab);
+  function open(id: string) {
+    setSource("LIVE");
+    select(id);
+    go("campaigns");
+    refresh((v) => v + 1);
+  }
+  function navigate(tab: string) {
+    if (!["dashboard", "results", "dataset"].includes(tab)) setSource("LIVE");
+    go(tab);
+  }
+  const scoped = !["dashboard", "run", "benchmarks"].includes(tab) && !demo;
   return (
-    <div className="flex h-screen bg-[#0b0f19] text-slate-100 overflow-hidden font-sans">
-      {/* Sidebar Navigation */}
+    <div className="flex h-screen bg-[#0b0f19] text-slate-100 overflow-hidden">
       <Sidebar
-        currentTab={currentTab}
-        setCurrentTab={setCurrentTab}
-        onOpenSystemInfo={() => setIsSystemInfoOpen(true)}
+        currentTab={tab}
+        setCurrentTab={navigate}
+        onOpenSystemInfo={() => show(true)}
       />
-
-      {/* Main Content Area */}
       <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
         <Header
-          title={pageInfo.title}
-          subtitle={pageInfo.subtitle}
-          systemInfo={systemInfo}
-          onRunNewClick={currentTab !== 'run' ? () => setCurrentTab('run') : undefined}
-          onRefresh={handleRefresh}
-          isRefreshing={isRefreshing}
+          title={titles[tab]}
+          subtitle="GreenBench research workspace"
+          systemInfo={sys.data}
           source={source}
-          onSourceChange={changeSource}
+          onSourceChange={(s) => {
+            setSource(s);
+            if (s === "DEMO DATA") go("dashboard");
+          }}
+          onRunNewClick={tab === "run" ? undefined : () => navigate("run")}
+          onRefresh={() => refresh((v) => v + 1)}
         />
-
-        {/* Data provenance banner: always visible */}
-        <div
-          className={`px-8 py-1.5 text-[11px] border-b flex items-center gap-2 shrink-0 ${
-            source === 'DEMO DATA'
-              ? 'bg-sky-950/60 border-sky-900 text-sky-200'
-              : source === 'LIVE'
-              ? 'bg-emerald-950/50 border-emerald-900 text-emerald-200'
-              : 'bg-amber-950/50 border-amber-900 text-amber-200'
-          }`}
-        >
-          {source === 'DEMO DATA' && (
-            <span><strong>DEMO DATA</strong> — synthetic, seeded values for demonstration. They are not hardware measurements and support no research conclusions.</span>
-          )}
-          {source === 'LIVE' && (
-            <span>
-              <strong>LIVE</strong> — benchmarks executed on this machine.{' '}
-              {systemInfo?.rapl_available
-                ? 'Energy: REAL MEASUREMENT (Intel RAPL).'
-                : 'Energy: UNAVAILABLE — Hardware energy measurement unavailable on this system.'}
-            </span>
-          )}
-          {source === 'ALL' && (
-            <span><strong>MIXED VIEW</strong> — demo and live values are combined. Do not draw conclusions from this view.</span>
-          )}
+        <div className={"provenance " + (demo ? "synthetic" : "")}>
+          {demo
+            ? "DEMO DATA · Deterministic synthetic observations for demonstration."
+            : "Research data · Verified workloads and recorded trial outcomes."}
         </div>
-
-        <main key={source} className="flex-1 overflow-y-auto p-8">
-          {currentTab === 'dashboard' && (
-            <DashboardPage
-              data={dashboardData}
-              loading={loadingDashboard}
-              onNavigateToRun={() => setCurrentTab('run')}
-              onNavigateToResults={() => setCurrentTab('results')}
+        <main className="research flex-1 overflow-auto" key={source + tab}>
+          <Notice error={sys.error || c.error} />
+          {scoped && (
+            <Panel title="Campaign">
+              <label>
+                Selected campaign
+                <select value={id} onChange={(e) => select(e.target.value)}>
+                  {!c.data?.length && <option value="">No campaigns</option>}
+                  {c.data?.map((r: Row) => (
+                    <option key={r.id} value={r.id}>
+                      {r.name} · {r.id.slice(0, 8)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {!id && (
+                <button onClick={() => navigate("run")}>
+                  Configure an experiment
+                </button>
+              )}
+            </Panel>
+          )}
+          {tab === "dashboard" &&
+            (demo ? (
+              <Demo version={version} navigate={navigate} />
+            ) : (
+              <ResearchDashboard version={version} open={open} />
+            ))}
+          {tab === "run" && <Configure created={open} />}
+          {tab === "benchmarks" && <Benchmarks />}
+          {tab === "campaigns" && id && (
+            <CampaignDetail
+              id={id}
+              key={id}
+              changed={() => refresh((v) => v + 1)}
             />
           )}
-
-          {currentTab === 'run' && (
-            <RunExperimentPage
-              onNavigateToResults={() => showLive('results')}
-              onNavigateToCompare={() => showLive('compare')}
+          {dataset && (
+            <ResearchDataset
+              key={id + source}
+              id={demo ? "" : id}
+              source={source}
             />
           )}
-
-          {currentTab === 'benchmarks' && <BenchmarksPage />}
-
-          {currentTab === 'results' && <ResultsPage />}
-
-          {currentTab === 'compare' && <ComparePage />}
-
-          {currentTab === 'analysis' && <EnergyAnalysisPage />}
-
-          {currentTab === 'prediction' && <PredictionPage />}
-
-          {currentTab === 'dataset' && <DatasetPage />}
+          {scoped && id && !dataset && tab !== "campaigns" && (
+            <ResearchAnalysis key={id + tab} tab={tab} id={id} />
+          )}
         </main>
       </div>
-
-      {/* System Information Modal */}
       <SystemInfoModal
-        isOpen={isSystemInfoOpen}
-        onClose={() => setIsSystemInfoOpen(false)}
-        info={systemInfo}
+        isOpen={modal}
+        onClose={() => show(false)}
+        info={sys.data}
       />
     </div>
   );
-};
-
+}
+function Demo({
+  version,
+  navigate,
+}: {
+  version: number;
+  navigate: (s: string) => void;
+}) {
+  const s = useResource("dashboard", { data_source: "DEMO DATA" }, version);
+  return s.error ? (
+    <Notice error={s.error} />
+  ) : (
+    <DashboardPage
+      data={s.data}
+      loading={!s.data}
+      onNavigateToRun={() => navigate("run")}
+      onNavigateToResults={() => navigate("results")}
+    />
+  );
+}
 export default App;

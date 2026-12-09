@@ -1,302 +1,366 @@
-"""
-Benchmark runner.
+"""Trusted native and Docker preparation, Linux process-group accounting and validation."""
 
-Only the predefined programs in app/benchmarks/<language>/ (or their Docker images)
-can be executed. The workload/language/optimization values are validated against
-whitelists, and commands are built as argument lists (never through a shell from
-user input).
-"""
-import os
-import sys
-import time
+import hashlib
 import json
+import os
+import platform
 import shutil
+import signal
 import subprocess
-import psutil
+import sys
+import tempfile
+import time
 from pathlib import Path
-from typing import Dict, Any, List, Optional
+from uuid import uuid4
 
-from app.core.config import (
-    BENCHMARKS_DIR, DATA_DIR, GO_BIN_DIR, DOCKERFILES_DIR, BENCH_TIMEOUT_SECONDS,
-    SUPPORTED_WORKLOADS, SUPPORTED_LANGUAGES, SUPPORTED_DEPLOYMENTS,
-    SUPPORTED_OPTIMIZATIONS, SUPPORTED_CONCURRENCIES,
-)
+import psutil
+from app.core.config import BENCHMARKS_DIR, DATA_DIR, DOCKERFILES_DIR
 from app.core.energy_monitor import EnergyMonitor
-from app.core.system_info import get_system_info
+from app.research.lease import inherited_fds
+from app.research.design import PROFILES_BY_LANGUAGE, WORKERS
+from app.research.workloads import PORTS, verify
 
-RUST_BIN_DIR = DATA_DIR / "bin_rust"
-RUST_BIN_DIR.mkdir(exist_ok=True, parents=True)
-
-WORKLOAD_FILENAME_MAP = {
-    "Matrix Multiplication": "matrix_mult",
-    "Sorting": "sorting",
-    "JSON Parsing": "json_parse",
-    "Cryptographic Hashing": "hash_bench",
-    "File Processing": "file_proc",
+TOOLS = {
+    "Python": (sys.executable, "python", "py"),
+    "Node.js": ("node", "nodejs", "js"),
+    "Go": ("go", "go", "go"),
+    "Rust": ("rustc", "rust", "rs"),
 }
-
-EXE = ".exe" if os.name == "nt" else ""
 
 
 class ToolchainUnavailable(RuntimeError):
-    """Required runtime (Go, Rust, Docker) is not installed/running."""
+    pass
 
 
-def validate_config(language: str, workload: str, deployment: str, optimization: str, concurrency: int):
-    if workload not in SUPPORTED_WORKLOADS:
-        raise ValueError(f"Unsupported workload: {workload}")
-    if language not in SUPPORTED_LANGUAGES:
-        raise ValueError(f"Unsupported language: {language}")
-    if deployment not in SUPPORTED_DEPLOYMENTS:
-        raise ValueError(f"Unsupported deployment: {deployment}")
-    if optimization not in SUPPORTED_OPTIMIZATIONS:
-        raise ValueError(f"Unsupported optimization: {optimization}")
-    if concurrency not in SUPPORTED_CONCURRENCIES:
-        raise ValueError(f"Unsupported concurrency: {concurrency}")
-
-
-def _run_tool(cmd: List[str], timeout: int = 180) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout)
-
-
-def _up_to_date(target: Path, source: Path) -> bool:
-    return target.exists() and target.stat().st_mtime >= source.stat().st_mtime
-
-
-def compile_rust_if_needed(source_path: Path, optimized: bool) -> Path:
-    """Default = rustc defaults (opt-level 0); Optimized = -C opt-level=3."""
-    target = RUST_BIN_DIR / f"{source_path.stem}{'_opt' if optimized else '_def'}{EXE}"
-    if _up_to_date(target, source_path):
-        return target
-    cmd = ["rustc"]
-    if optimized:
-        cmd += ["-C", "opt-level=3"]
-    cmd += [str(source_path), "-o", str(target)]
-    res = _run_tool(cmd)
-    if res.returncode != 0:
-        raise RuntimeError(f"Rust compilation failed: {res.stderr.strip()[:400]}")
-    return target
-
-
-def compile_go_if_needed(source_path: Path, optimized: bool) -> Path:
-    """
-    Go is compiled once (go build) so that compile time is NOT part of the measurement.
-    Default = plain `go build`; Optimized = `-trimpath -ldflags "-s -w"` (smaller binary,
-    the Go compiler already optimizes by default, so expect small differences).
-    """
-    target = GO_BIN_DIR / f"{source_path.stem}{'_opt' if optimized else '_def'}{EXE}"
-    if _up_to_date(target, source_path):
-        return target
-    cmd = ["go", "build"]
-    if optimized:
-        cmd += ["-trimpath", "-ldflags", "-s -w"]
-    cmd += ["-o", str(target), str(source_path)]
-    res = _run_tool(cmd)
-    if res.returncode != 0:
-        raise RuntimeError(f"Go build failed: {res.stderr.strip()[:400]}")
-    return target
-
-
-def _docker_image(language: str) -> str:
-    return f"greenbench-{language.lower().replace('.', '')}"
-
-
-def ensure_docker_image(language: str):
-    image = _docker_image(language)
-    if _run_tool(["docker", "image", "inspect", image], timeout=30).returncode == 0:
-        return image
-    dockerfile = DOCKERFILES_DIR / f"Dockerfile.{language.lower().replace('.', '')}"
-    if not dockerfile.exists():
-        raise RuntimeError(f"No Dockerfile for {language}")
-    res = _run_tool(["docker", "build", "-t", image, "-f", str(dockerfile), str(BENCHMARKS_DIR)], timeout=900)
-    if res.returncode != 0:
-        raise RuntimeError(f"Docker build failed: {res.stderr.strip()[-400:]}")
-    return image
-
-
-def _native_args(language: str, file_base: str, concurrency: int, optimization: str, optimized: bool):
-    conc, opt = str(concurrency), optimization
-    if language == "Python":
-        cmd = [sys.executable] + (["-O"] if optimized else [])
-        return cmd + [str(BENCHMARKS_DIR / "python" / f"{file_base}.py"), "--concurrency", conc, "--optimization", opt]
-    if language == "Node.js":
-        node_bin = shutil.which("node") or "node"
-        # Optimized: larger young generation (fewer scavenges) for allocation-heavy workloads
-        cmd = [node_bin] + (["--max-semi-space-size=64"] if optimized else [])
-        return cmd + [str(BENCHMARKS_DIR / "nodejs" / f"{file_base}.js"), "--concurrency", conc, "--optimization", opt]
-    if language == "Go":
-        binary = compile_go_if_needed(BENCHMARKS_DIR / "go" / f"{file_base}.go", optimized)
-        return [str(binary), f"-concurrency={conc}", f"-optimization={opt}"]
-    if language == "Rust":
-        binary = compile_rust_if_needed(BENCHMARKS_DIR / "rust" / f"{file_base}.rs", optimized)
-        return [str(binary), "--concurrency", conc, "--optimization", opt]
-    raise ValueError(f"Unsupported language: {language}")
-
-
-def _docker_program(language: str, file_base: str, concurrency: int, optimization: str, optimized: bool):
-    """Path/args of the benchmark INSIDE the container (see app/docker/Dockerfile.*)."""
-    conc, opt = str(concurrency), optimization
-    if language == "Python":
-        return ["python"] + (["-O"] if optimized else []) + [f"/bench/{file_base}.py", "--concurrency", conc, "--optimization", opt]
-    if language == "Node.js":
-        return ["node"] + (["--max-semi-space-size=64"] if optimized else []) + [f"/bench/{file_base}.js", "--concurrency", conc, "--optimization", opt]
-    if language == "Go":
-        return [f"/bench/bin/{file_base}_{'opt' if optimized else 'def'}", f"-concurrency={conc}", f"-optimization={opt}"]
-    if language == "Rust":
-        return [f"/bench/bin/{file_base}_{'opt' if optimized else 'def'}", "--concurrency", conc, "--optimization", opt]
-    raise ValueError(f"Unsupported language: {language}")
-
-
-# Shell wrapper executed INSIDE the container to read its own cgroup-v2 counters.
-# (psutil on the host would only see the `docker` CLI process, not the workload.)
-_CGROUP_WRAPPER = (
-    '"$@"; rc=$?; '
-    'echo "GB_MEMPEAK=$(cat /sys/fs/cgroup/memory.peak 2>/dev/null)"; '
-    'echo "GB_CPUUSEC=$(awk \'/^usage_usec/{print $2}\' /sys/fs/cgroup/cpu.stat 2>/dev/null)"; '
-    'exit $rc'
-)
-
-
-def prepare_command(language: str, workload: str, deployment: str, optimization: str, concurrency: int) -> List[str]:
-    """Validates the config, checks toolchains, compiles if needed and returns the argv to run."""
-    validate_config(language, workload, deployment, optimization, concurrency)
-    file_base = WORKLOAD_FILENAME_MAP[workload]
-    optimized = optimization == "Optimized"
-    info = get_system_info()
-
-    if deployment == "Docker":
-        if not info["docker_available"]:
-            raise ToolchainUnavailable("Docker is not installed or the Docker daemon is not running.")
-        image = ensure_docker_image(language)
-        prog = _docker_program(language, file_base, concurrency, optimization, optimized)
-        return ["docker", "run", "--rm", image, "sh", "-c", _CGROUP_WRAPPER, "gb"] + prog
-
-    if language == "Go" and not info["go_available"]:
-        raise ToolchainUnavailable("Go compiler (go) is not installed on this system.")
-    if language == "Rust" and not info["rust_available"]:
-        raise ToolchainUnavailable("Rust compiler (rustc) is not installed on this system.")
-    if language == "Node.js" and not info["node_available"]:
-        raise ToolchainUnavailable("Node.js is not installed on this system.")
-    return _native_args(language, file_base, concurrency, optimization, optimized)
-
-
-def _peak_memory_mb(ps_proc: psutil.Process) -> float:
-    """Best available peak-RSS reading for a live process (cross-platform)."""
+def tool(argv, timeout=300, env=None):
     try:
-        if sys.platform.startswith("linux"):
-            with open(f"/proc/{ps_proc.pid}/status") as fh:
-                for line in fh:
-                    if line.startswith("VmHWM:"):
-                        return int(line.split()[1]) / 1024.0
-        mem = ps_proc.memory_info()
-        peak = getattr(mem, "peak_wset", None)  # Windows
-        return (peak or mem.rss) / (1024 * 1024)
-    except Exception:
-        return 0.0
+        p = subprocess.run(
+            argv, capture_output=True, text=True, timeout=timeout, env=env
+        )
+    except FileNotFoundError as exc:
+        raise ToolchainUnavailable(f"{argv[0]} is unavailable") from exc
+    if p.returncode:
+        raise RuntimeError(p.stderr[-1000:] or f"{argv[0]} exited {p.returncode}")
+    return p.stdout.strip()
 
 
-def _failure(run_number: int, status: str, msg: str, exec_ms: float = 0.0) -> Dict[str, Any]:
-    return {
-        "run_number": run_number, "status": status, "error_message": msg[:500],
-        "execution_time_ms": exec_ms, "energy_joules": None, "energy_available": False,
-        "data_source": "UNAVAILABLE", "cpu_percent": 0.0, "memory_mb": 0.0, "throughput": 0.0,
-    }
+def validate_config(language, workload, deployment, optimization, concurrency):
+    if (
+        language not in TOOLS
+        or workload not in PORTS
+        or deployment not in ("Docker", "Native")
+        or concurrency not in WORKERS
+    ):
+        raise ValueError("Unsupported benchmark configuration")
+    if optimization not in PROFILES_BY_LANGUAGE[language]:
+        raise ValueError(f"{language} {optimization} is inapplicable")
 
 
-def execute_single_run(cmd: List[str], run_number: int, is_docker: bool = False, on_stage=None) -> Dict[str, Any]:
-    """
-    Runs one prepared command and measures it.
-      time:    time.perf_counter() around the whole process (includes process start-up)
-      CPU:     psutil CPU-time / wall-time * 100 (100% = one full core; >100% = multi-core)
-      memory:  peak resident set size (psutil / VmHWM); cgroup memory.peak for Docker
-      energy:  EnergyMonitor (RAPL) or UNAVAILABLE - never estimated
-    """
-    stage = on_stage or (lambda s: None)
-    energy_mon = EnergyMonitor()
-
-    stage("EXECUTING")
-    energy_mon.start()
-    t_start = time.perf_counter()
-    peak_mb, cpu_seconds = 0.0, 0.0
-    proc = None
-    try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+def prepare(config):
+    language, workload, deploy, opt, w = (
+        config[k]
+        for k in ("language", "workload", "deployment", "optimization", "concurrency")
+    )
+    validate_config(language, workload, deploy, opt, w)
+    exe, folder, ext = TOOLS[language]
+    flags, rationale = PROFILES_BY_LANGUAGE[language][opt]
+    stem = PORTS[workload]
+    src = BENCHMARKS_DIR / folder
+    source = src / f"{stem}.{ext}"
+    h = hashlib.sha256()
+    for f in sorted(src.glob(f"*.{ext}")):
+        h.update(f.name.encode() + b"\0" + f.read_bytes())
+    h.update(json.dumps([flags, platform.machine(), platform.system()]).encode())
+    if deploy == "Docker":
+        if not shutil.which("docker"):
+            raise ToolchainUnavailable("Docker CLI unavailable")
         try:
-            ps_proc = psutil.Process(proc.pid)
-        except Exception:
-            ps_proc = None
+            tool(["docker", "info", "--format", "{{.ServerVersion}}"], 15)
+        except RuntimeError as exc:
+            raise ToolchainUnavailable("Docker daemon unavailable") from exc
+        recipe = DOCKERFILES_DIR / f"Dockerfile.{folder}"
+        h.update(recipe.read_bytes())
+        tag = f"greenbench-{folder}:{h.hexdigest()[:24]}"
+        try:
+            image = tool(["docker", "image", "inspect", "-f", "{{.Id}}", tag])
+        except RuntimeError:
+            tool(
+                [
+                    "docker",
+                    "build",
+                    "--build-arg",
+                    f"LEVEL={opt}",
+                    "-f",
+                    str(recipe),
+                    "-t",
+                    tag,
+                    str(BENCHMARKS_DIR),
+                ],
+                900,
+            )
+            image = tool(["docker", "image", "inspect", "-f", "{{.Id}}", tag])
+        runtime = "python" if language == "Python" else exe
+        version = tool(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--network=none",
+                image,
+                runtime,
+                "version" if language == "Go" else "--version",
+            ]
+        )
+        cmd = (
+            [runtime, *flags, f"/bench/{stem}.{ext}"]
+            if language in ("Python", "Node.js")
+            else [f"/bench/bin/{stem}"]
+        )
+    else:
+        image = None
+        version = tool([exe, "version" if language == "Go" else "--version"])
+        h.update(version.encode())
+        if language in ("Python", "Node.js"):
+            if language == "Node.js" and flags:
+                tool([exe, *flags, "-e", "void 0"])
+            cmd = [exe, *flags, str(source)]
+        else:
+            cache = DATA_DIR / "build" / h.hexdigest()
+            cache.mkdir(parents=True, exist_ok=True)
+            target = cache / stem
+            if not target.exists():
+                with tempfile.TemporaryDirectory(dir=cache) as tmp:
+                    binary = str(Path(tmp) / stem)
+                    env = dict(
+                        os.environ,
+                        GOCACHE=str(DATA_DIR / "gocache"),
+                        GOENV="off",
+                        GOFLAGS="",
+                        CGO_ENABLED="0",
+                        GOTOOLCHAIN="local",
+                    )
+                    argv = (
+                        [
+                            exe,
+                            "build",
+                            *flags,
+                            "-o",
+                            binary,
+                            str(source),
+                            str(src / "suite.go"),
+                        ]
+                        if language == "Go"
+                        else [exe, *flags, str(source), "-o", binary]
+                    )
+                    tool(argv, env=env)
+                    os.replace(binary, target)
+            cmd = [str(target)]
+    return dict(
+        command=cmd,
+        runtime_version=version,
+        image_digest=image,
+        flags=flags,
+        rationale=rationale,
+        build_key=h.hexdigest(),
+    )
 
-        deadline = t_start + BENCH_TIMEOUT_SECONDS
-        while proc.poll() is None:
-            if time.perf_counter() > deadline:
-                proc.kill()
-                proc.communicate()
-                return _failure(run_number, "FAILED", f"Timed out after {BENCH_TIMEOUT_SECONDS}s", BENCH_TIMEOUT_SECONDS * 1000.0)
-            if ps_proc is not None:
+
+def derived(duration, units, raw, idle):
+    idle_j = duration * idle if idle is not None else None
+    adjusted = raw - idle_j if raw is not None and idle_j is not None else None
+    return dict(
+        duration_seconds=duration,
+        execution_time_ms=duration * 1000,
+        raw_energy_joules=raw,
+        idle_power_watts=idle,
+        idle_energy_joules=idle_j,
+        adjusted_energy_joules=adjusted,
+        average_power_watts=raw / duration
+        if raw is not None and duration > 0
+        else None,
+        throughput=units / duration if units is not None and duration > 0 else None,
+        energy_efficiency=units / adjusted
+        if units is not None and adjusted is not None and adjusted > 0
+        else None,
+        energy_per_work_unit=adjusted / units
+        if adjusted is not None and adjusted > 0 and units
+        else None,
+    )
+
+
+CGROUP = '"$@"; rc=$?; echo "GB_CPU=$(awk \'/^usage_usec/{print $2}\' /sys/fs/cgroup/cpu.stat)"; echo "GB_RSS=$(cat /sys/fs/cgroup/memory.peak)"; exit $rc'
+
+
+def execute(
+    prepared,
+    config,
+    expected,
+    directory,
+    timeout=120,
+    idle=None,
+    affinity=(),
+    cancel=lambda: False,
+):
+    with tempfile.TemporaryDirectory(dir=directory) as trial_dir:
+        os.link(Path(directory) / "input.bin", Path(trial_dir) / "input.bin")
+        return measured_process(
+            prepared, config, expected, trial_dir, timeout, idle, affinity, cancel
+        )
+
+
+class BenchmarkFailure(RuntimeError):
+    def __init__(self, message, metrics, cancelled=False):
+        super().__init__(message)
+        self.metrics = metrics
+        self.cancelled = cancelled
+
+
+def measured_process(
+    prepared, config, expected, directory, timeout, idle, affinity, cancel
+):
+    cmd = prepared["command"] + [
+        str(config["concurrency"]),
+        str(expected["input_size"]),
+        str(config["seed"]),
+    ]
+    image = prepared["image_digest"]
+    name = "gb-" + uuid4().hex
+    if image:
+        cmd = [
+            "docker",
+            "run",
+            "--name",
+            name,
+            "--rm",
+            "--network=none",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "--pids-limit=256",
+            "--user",
+            "65534:65534",
+            "--workdir",
+            "/tmp",
+            "--mount",
+            f"type=bind,src={Path(directory).resolve() / 'input.bin'},dst=/tmp/input.bin,readonly",
+            *(["--cpuset-cpus", ",".join(map(str, affinity))] if affinity else []),
+            image,
+            "sh",
+            "-c",
+            CGROUP,
+            "gb",
+            *cmd,
+        ]
+    elif affinity:
+        cmd = ["taskset", "-c", ",".join(map(str, affinity)), *cmd]
+    meter = EnergyMonitor()
+    peak = None
+    failure = None
+    cancelled = False
+    with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+        meter.start()
+        start = time.perf_counter()
+        proc = subprocess.Popen(
+            cmd,
+            cwd=directory,
+            stdout=stdout,
+            stderr=stderr,
+            start_new_session=True,
+            pass_fds=inherited_fds(),
+        )
+        try:
+            root = psutil.Process(proc.pid)
+            next_cancel = start + 0.25
+            while True:
+                pid, status, usage = os.wait4(proc.pid, os.WNOHANG)
+                if pid:
+                    proc.returncode = os.waitstatus_to_exitcode(status)
+                    break
+                now = time.perf_counter()
+                if now - start > timeout:
+                    failure = "Benchmark exceeded timeout"
+                    break
+                if now >= next_cancel:
+                    if cancel():
+                        failure = "Trial cancelled"
+                        cancelled = True
+                        break
+                    next_cancel = now + 0.25
+                if now - meter.sampled >= 0.1:
+                    meter.sample()
+                if not image:
+                    try:
+                        rss = sum(
+                            p.memory_info().rss
+                            for p in [root, *root.children(recursive=True)]
+                            if p.is_running()
+                        )
+                        peak = max(peak or 0, rss)
+                    except psutil.Error:
+                        pass
+                time.sleep(0.002)
+        finally:
+            if proc.returncode is None:
                 try:
-                    ct = ps_proc.cpu_times()
-                    cpu_seconds = max(cpu_seconds, ct.user + ct.system)
-                    peak_mb = max(peak_mb, _peak_memory_mb(ps_proc))
-                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
                     pass
-            time.sleep(0.01)
-
-        stdout, stderr = proc.communicate()
-        t_end = time.perf_counter()
-        energy = energy_mon.stop()
-        stage("COLLECTING")
-
-        wall = max(1e-6, t_end - t_start)
-        execution_time_ms = round(wall * 1000.0, 2)
-
-        if proc.returncode != 0:
-            return _failure(run_number, "FAILED", stderr.strip() or stdout.strip() or f"Exit code {proc.returncode}", execution_time_ms)
-
-        payload: Dict[str, Any] = {}
-        cg_mem_peak, cg_cpu_usec = None, None
-        for line in stdout.splitlines():
-            line = line.strip()
-            if line.startswith("GB_MEMPEAK="):
-                v = line.split("=", 1)[1]
-                cg_mem_peak = int(v) if v.isdigit() else None
-            elif line.startswith("GB_CPUUSEC="):
-                v = line.split("=", 1)[1]
-                cg_cpu_usec = int(v) if v.isdigit() else None
-            elif line.startswith("{") and line.endswith("}") and not payload:
-                try:
-                    payload = json.loads(line)
-                except Exception:
-                    pass
-        if not payload:
-            return _failure(run_number, "FAILED", "Benchmark produced no JSON result line on stdout.", execution_time_ms)
-
-        note = None
-        if is_docker:
-            if cg_mem_peak is not None and cg_cpu_usec is not None:
-                peak_mb = cg_mem_peak / (1024 * 1024)
-                cpu_seconds = cg_cpu_usec / 1e6
-            else:
-                note = "Container cgroup counters unavailable; CPU/memory not measured for this Docker run."
-                peak_mb, cpu_seconds = 0.0, 0.0
-
-        operations = payload.get("operations", 0)
-        bytes_proc = payload.get("bytes_processed", 0)
-        # Throughput: MB/s for byte-oriented workloads, operations/s otherwise.
-        throughput = round((bytes_proc / (1024 * 1024)) / wall, 2) if bytes_proc > 0 else round(operations / wall, 2)
-
-        return {
-            "run_number": run_number,
-            "status": "SUCCESS",
-            "error_message": note,
-            "execution_time_ms": execution_time_ms,
-            "energy_joules": energy["energy_joules"],
-            "energy_available": energy["energy_available"],
-            "data_source": energy["status"],  # "REAL MEASUREMENT" | "UNAVAILABLE" (energy channel)
-            "cpu_percent": round(cpu_seconds / wall * 100.0, 2),
-            "memory_mb": round(peak_mb, 2),
-            "throughput": throughput,
-        }
-    except Exception as e:  # never crash the API
-        if proc is not None and proc.poll() is None:
-            proc.kill()
-        return _failure(run_number, "FAILED", f"Execution error: {e}")
+                _, status, usage = os.wait4(proc.pid, 0)
+                proc.returncode = os.waitstatus_to_exitcode(status)
+                if image:
+                    subprocess.run(
+                        ["docker", "rm", "-f", name], capture_output=True, timeout=30
+                    )
+            duration = time.perf_counter() - start
+            reading = meter.stop()
+        stdout.seek(0)
+        stderr.seek(0)
+        lines = stdout.read(65536).decode().splitlines()
+        errors = stderr.read(4096).decode(errors="replace")
+    out = {}
+    try:
+        decoded = json.loads(lines[0]) if lines else {}
+        if isinstance(decoded, dict):
+            out = decoded
+        if proc.returncode:
+            raise ValueError(f"Exit {proc.returncode}: {errors[-1000:]}")
+        verify(out, expected, config["concurrency"])
+    except (ValueError, TypeError) as exc:
+        failure = failure or str(exc)
+    if image:
+        stats = dict(s.split("=", 1) for s in lines[1:] if "=" in s)
+        cpu = int(stats["GB_CPU"]) / 1e6 if stats.get("GB_CPU", "").isdigit() else None
+        peak = int(stats["GB_RSS"]) if stats.get("GB_RSS", "").isdigit() else None
+    else:
+        cpu = usage.ru_utime + usage.ru_stime
+        peak = max(peak or 0, usage.ru_maxrss * 1024) or None
+    metrics = derived(
+        duration,
+        expected["completed_work_units"] if not failure else None,
+        reading["energy_joules"],
+        idle,
+    )
+    quality = []
+    if not reading["energy_available"]:
+        quality.append(reading["message"])
+    if (
+        metrics["adjusted_energy_joules"] is not None
+        and metrics["adjusted_energy_joules"] <= 0
+    ):
+        quality.append("Nonpositive adjusted energy")
+    result = dict(
+        **metrics,
+        output=out,
+        checksum_valid=not bool(failure),
+        return_code=proc.returncode,
+        cpu_seconds=cpu,
+        cpu_percent=cpu * 100 / duration if cpu is not None else None,
+        memory_mb=peak / 2**20 if peak is not None else None,
+        energy_domains=reading["domains"],
+        quality=quality,
+        throughput_unit=expected["work_unit_type"] + "/s",
+        data_source="REAL",
+        measurement_source=reading["status"],
+    )
+    if failure:
+        raise BenchmarkFailure(failure, result, cancelled)
+    return result

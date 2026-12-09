@@ -1,82 +1,92 @@
-import os
-import glob
-from typing import Dict, Any, List
+"""Linux powercap sampling. Package totals exclude children and alternate MMIO aliases."""
+
+import time
+from pathlib import Path
+
+
+def read_int(path):
+    try:
+        value = int(path.read_text().strip())
+        return value if value >= 0 else None
+    except (OSError, ValueError):
+        return None
 
 
 class EnergyMonitor:
-    """
-    Hardware energy monitor abstraction.
-
-    On Linux hosts exposing Intel RAPL (/sys/class/powercap/intel-rapl) the cumulative
-    package energy counters (microjoules) are sampled before and after a benchmark.
-    If RAPL is unavailable or unreadable, NO value is invented: the monitor reports
-    UNAVAILABLE and energy_joules = None.
-
-    Caveat (documented in README): RAPL package energy is system/socket-wide, so it
-    includes background activity of other processes, not only the benchmark.
-    """
-
-    RAPL_BASE = "/sys/class/powercap/intel-rapl"
-
-    def __init__(self):
-        self.rapl_files: List[str] = self._detect_rapl_files()
-        self.is_supported = len(self.rapl_files) > 0
-        self.start_energy_uj: Dict[str, int] = {}
-        self.max_range_uj: Dict[str, int] = {f: self._read_max_range(f) for f in self.rapl_files}
-
-    def _detect_rapl_files(self) -> List[str]:
-        if not os.path.exists(self.RAPL_BASE):
-            return []
-        # Top-level package domains only (intel-rapl:N), so sub-domains are not double counted.
-        files = glob.glob(f"{self.RAPL_BASE}/intel-rapl:[0-9]*/energy_uj")
-        files = [f for f in files if f.count("intel-rapl:") == 1]
-        return sorted(f for f in files if os.access(f, os.R_OK) and self._read_file_safe(f) is not None)
-
-    @staticmethod
-    def _read_file_safe(path: str):
-        try:
-            with open(path, "r") as fh:
-                return int(fh.read().strip())
-        except Exception:
-            return None
-
-    def _read_max_range(self, energy_file: str) -> int:
-        val = self._read_file_safe(os.path.join(os.path.dirname(energy_file), "max_energy_range_uj"))
-        return val or 0
+    def __init__(self, root="/sys/class/powercap"):
+        self.domains = {}
+        seen = set()
+        paths = sorted(Path(root).glob("*:*"))
+        # Some kernels expose nested zones only below their controller symlink.
+        paths += [
+            p
+            for controller in Path(root).glob("*")
+            if ":" not in controller.name
+            for p in controller.glob("**/energy_uj")
+            for p in [p.parent]
+        ]
+        for path in paths:
+            try:
+                name = (path / "name").read_text().strip().lower()
+            except OSError:
+                continue
+            if "mmio" in path.name or path.resolve() in seen:
+                continue
+            seen.add(path.resolve())
+            if name.startswith("package") or name == "dram":
+                self.domains[path.name] = (
+                    name,
+                    path / "energy_uj",
+                    read_int(path / "max_energy_range_uj"),
+                )
+        packages = [
+            p for name, p, _ in self.domains.values() if name.startswith("package")
+        ]
+        self.is_supported = bool(packages) and all(
+            read_int(p) is not None for p in packages
+        )
 
     def start(self):
-        if self.is_supported:
-            self.start_energy_uj = {f: (self._read_file_safe(f) or 0) for f in self.rapl_files}
+        self.previous = {k: read_int(path) for k, (_, path, _) in self.domains.items()}
+        self.total = {k: 0 if v is not None else None for k, v in self.previous.items()}
+        self.sampled = time.monotonic()
 
-    def stop(self) -> Dict[str, Any]:
-        if not self.is_supported:
-            return {
-                "energy_joules": None,
-                "energy_available": False,
-                "status": "UNAVAILABLE",
-                "message": "Hardware energy measurement unavailable on this system.",
-            }
+    def sample(self):
+        now = time.monotonic()
+        for k, (_, path, maximum) in self.domains.items():
+            old, new = self.previous[k], read_int(path)
+            self.previous[k] = new
+            if self.total[k] is None:
+                continue
+            if new is None or old is None or (maximum and max(new, old) > maximum):
+                self.total[k] = None
+                continue
+            delta = new - old
+            if delta < 0:
+                # Only accept a crossing near the known endpoints. Ambiguous resets invalidate the trial.
+                if not maximum or old < 0.9 * maximum or new > 0.1 * maximum:
+                    self.total[k] = None
+                    continue
+                delta += maximum
+            self.total[k] += delta
+        self.sampled = now
 
-        total_uj = 0
-        for f in self.rapl_files:
-            start_val = self.start_energy_uj.get(f, 0)
-            end_val = self._read_file_safe(f)
-            if end_val is None:
-                return {
-                    "energy_joules": None,
-                    "energy_available": False,
-                    "status": "UNAVAILABLE",
-                    "message": "Hardware energy measurement unavailable on this system.",
-                }
-            if end_val >= start_val:
-                total_uj += end_val - start_val
-            else:  # counter wrapped around max_energy_range_uj
-                total_uj += (self.max_range_uj.get(f, 0) - start_val) + end_val
-
-        energy_j = round(total_uj / 1_000_000.0, 4)
-        return {
-            "energy_joules": energy_j,
-            "energy_available": True,
-            "status": "REAL MEASUREMENT",
-            "message": f"Intel RAPL package energy: {energy_j} J",
+    def stop(self):
+        self.sample()
+        domains = {
+            k: dict(name=self.domains[k][0], joules=v / 1e6 if v is not None else None)
+            for k, v in self.total.items()
         }
+        packages = [
+            x["joules"] for x in domains.values() if x["name"].startswith("package")
+        ]
+        valid = bool(packages) and None not in packages
+        return dict(
+            energy_joules=sum(packages) if valid else None,
+            energy_available=valid,
+            domains=domains,
+            status="REAL MEASUREMENT" if valid else "UNAVAILABLE",
+            message="Package counters sampled"
+            if valid
+            else "Missing, unreadable or discontinuous package counter",
+        )

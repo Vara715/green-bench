@@ -129,7 +129,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                 <Zap className="w-4 h-4 text-emerald-400" />
                 Energy Consumption by Language
               </h3>
-              <p className="text-xs text-slate-400">Average energy consumed in Joules</p>
+              <p className="text-xs text-slate-400">Synthetic sorting reference · native, default profile, one worker</p>
             </div>
             <span className="text-[10px] font-mono text-emerald-400 bg-emerald-950 px-2 py-0.5 rounded border border-emerald-800">
               Lower is Better

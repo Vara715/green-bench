@@ -39,11 +39,11 @@ WORKLOAD_PROFILES = {
 }
 
 def seed_demo_dataset(db: Session, force: bool = False):
-    existing_count = db.query(Experiment).count()
+    existing_count = db.query(BenchmarkRun).filter_by(data_source="DEMO DATA").count()
     if existing_count > 0 and not force:
         return
 
-    now = datetime.now(timezone.utc)
+    now = datetime(2000, 1, 3, tzinfo=timezone.utc)
     base_time = now - timedelta(days=2)
 
     configs = [
